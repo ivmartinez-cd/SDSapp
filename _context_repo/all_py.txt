@@ -1,0 +1,2156 @@
+# Repo: C:\Users\Usuario\Desktop\App SDS
+# Generated: 2026-02-08T11:06:30
+
+
+==========================================================================================
+# FILE: app/app.py
+==========================================================================================
+# Streamlit UI (orquestación)
+# app/app.py
+"""
+Streamlit UI – Orquestación general del analizador de fallas de impresora.
+
+Flujo:
+1) Usuario pega texto
+2) Parseo (parsing.py)
+3) Clasificación (classification.py)
+4) Construcción de incidentes (incidents.py)
+5) Decisión si requiere técnico (incidents.py)
+6) Resumen narrativo (summary.py)
+7) Visualización + export Excel (excel_report.py)
+"""
+
+import streamlit as st
+import pandas as pd
+from datetime import date
+
+from config import load_policy
+from parsing import parse_pasted_table
+from classification import classify_event
+from incidents import build_incidents, decide_service_needed
+from summary import build_narrative_summary
+from styling import style_rows_by_sev
+from excel_report import make_excel_report
+
+# =========================
+# Policy (config editable)
+# =========================
+POLICY = load_policy()
+INCIDENT_WINDOWS_MIN = POLICY["incidents"]["window_minutes_options"]
+DEFAULT_WINDOW = POLICY["incidents"]["window_minutes_default"]
+
+# =========================
+# Page config
+# =========================
+st.set_page_config(
+    page_title="Analizador de fallas de impresora",
+    layout="wide",
+)
+
+st.title("🖨️ Analizador de fallas de impresora (logs)")
+
+
+# =========================
+# Input
+# =========================
+with st.expander("📋 Pegá el texto aquí (tal cual lo copia el botón)", expanded=True):
+    sample = (
+        "Tipo de evento\tCódigo de evento\tFecha de evento\tN.º total de impresiones\tVersión del firmware\tAyuda\n"
+        "Warning\t10.00.58\t16-ene-2026 23:21:01\t211336\t2502087_007707\tErrors in the 10.* family are related to toner cartridges...\n"
+    )
+    text = st.text_area(
+        "Texto pegado (TAB)",
+        height=260,
+        value="",
+        placeholder=sample,
+    )
+
+
+colA, colB, colC = st.columns([1, 1, 2])
+with colA:
+    window = st.select_slider(
+    "Ventana para agrupar incidentes (min)",
+    options=INCIDENT_WINDOWS_MIN,
+    value=DEFAULT_WINDOW,
+    )   
+
+with colB:
+    st.caption("Warning/Error cercanos en el tiempo se agrupan en un mismo incidente.")
+with colC:
+    run = st.button("▶ Analizar", type="primary", width="stretch")
+
+
+# =========================
+# Processing
+# =========================
+if run:
+    # -------- Parse --------
+    df = parse_pasted_table(text)
+
+    if df.empty:
+        st.error("No se pudo parsear la tabla. Verificá que esté pegada con TAB y con encabezados correctos.")
+        st.stop()
+
+    # -------- Classification --------
+    rules = df.apply(lambda r: classify_event(r["codigo"], r["tipo"]), axis=1)
+    df["categoria"] = [r.category for r in rules]
+    df["severidad"] = [r.severity for r in rules]
+
+    sev_rank_map = {"CRITICO": 3, "ALTO": 2, "MEDIO": 1, "INFO": 0}
+    df["sev_rank"] = df["severidad"].map(sev_rank_map).fillna(0).astype(int)
+
+    # -------- Incidents --------
+    df2, incidents = build_incidents(df, window_minutes=window)
+
+    # -------- Decide service (ticket técnico) --------
+    if not incidents.empty:
+        incidents = decide_service_needed(df2, incidents)
+
+    # -------- Summary --------
+    summary = build_narrative_summary(df2, incidents, window_minutes=window)
+
+    st.subheader("🧠 Resumen automático")
+    st.text(summary)
+    st.divider()
+
+    # =========================
+    # KPIs
+    # =========================
+    c1, c2, c3, c4, c5 = st.columns(5)
+
+    c1.metric("Eventos", len(df2))
+    c2.metric("Errores", int((df2["tipo"].str.lower() == "error").sum()))
+    c3.metric("Warnings", int((df2["tipo"].str.lower() == "warning").sum()))
+    c4.metric("Incidentes", int(len(incidents)) if not incidents.empty else 0)
+
+    if (
+        not incidents.empty
+        and "Impresiones desde incidente anterior" in incidents.columns
+        and incidents["Impresiones desde incidente anterior"].notna().any()
+    ):
+        avg_delta = (
+            incidents["Impresiones desde incidente anterior"]
+            .dropna()
+            .astype(float)
+            .mean()
+        )
+        c5.metric(
+            "Prom. impresiones entre incidentes",
+            f"{avg_delta:,.0f}".replace(",", "."),
+        )
+    else:
+        c5.metric("Prom. impresiones entre incidentes", "—")
+
+    st.divider()
+
+    # =========================
+    # Charts
+    # =========================
+    left, right = st.columns([1, 1])
+
+    ew = df2[df2["tipo"].str.lower().isin(["error", "warning"])].copy()
+
+    with left:
+        st.subheader("Errores + Warnings por categoría")
+        cat_counts = (
+            ew.groupby("categoria")
+            .size()
+            .sort_values(ascending=False)
+            .reset_index(name="cantidad")
+        )
+        if not cat_counts.empty:
+            st.bar_chart(cat_counts.set_index("categoria")["cantidad"])
+        else:
+            st.info("No hay errores/warnings para graficar.")
+
+    with right:
+        st.subheader("Timeline de errores/warnings (por día)")
+        if not ew.empty:
+            tmp = ew.copy()
+            tmp["dia"] = pd.to_datetime(tmp["fecha_dt"]).dt.date
+            day_counts = tmp.groupby("dia").size().reset_index(name="cantidad")
+            st.line_chart(day_counts.set_index("dia")["cantidad"])
+        else:
+            st.info("No hay errores/warnings para graficar.")
+
+    st.divider()
+
+    # =========================
+    # Tables
+    # =========================
+    st.subheader("📄 Eventos (coloreados por severidad)")
+
+    show_cols = [
+        "tipo",
+        "codigo",
+        "fecha",
+        "contador",
+        "firmware",
+        "categoria",
+        "severidad",
+        "incidente_id",
+        "ayuda",
+    ]
+    view = df2.copy()
+    if "incidente_id" in view.columns:
+        view["incidente_id"] = view["incidente_id"].astype("Int64")
+
+    view = view[[c for c in show_cols if c in view.columns]]
+
+    st.dataframe(
+        view.style.apply(style_rows_by_sev, axis=1),
+        width="stretch",
+        height=520,
+    )
+
+    st.subheader("📦 Incidentes detectados")
+    if incidents.empty:
+        st.info("No se detectaron incidentes con esta configuración.")
+    else:
+        inc_view = incidents.copy()
+        for col in ("Inicio", "Fin"):
+            if col in inc_view.columns:
+                inc_view[col] = pd.to_datetime(inc_view[col]).dt.strftime("%d-%m-%Y %H:%M:%S")
+
+        st.dataframe(inc_view, width="stretch", height=360)
+
+    # =========================
+    # Export Excel
+    # =========================
+    st.divider()
+    today_str = date.today().isoformat()
+    filename = f"reporte_fallas_{today_str}.xlsx"
+
+    xls_bytes = make_excel_report(df2, incidents)
+
+    st.download_button(
+        label=f"⬇️ Descargar Excel ({filename})",
+        data=xls_bytes,
+        file_name=filename,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        width="stretch",
+    )
+
+==========================================================================================
+# FILE: app/classification.py
+==========================================================================================
+# Reglas de clasificación (código -> categoría/severidad)
+# app/classification.py
+"""
+Reglas de clasificación: categoría + severidad.
+La idea es que esto sea fácil de ajustar sin tocar el resto del sistema.
+
+Importante:
+- La familia 10.* es de SUPPLIES (toner/consumibles). No es "Fuser" en general.
+- Solo 10.23.* refiere a Fuser kit (según tu referencia).
+"""
+
+import re
+from dataclasses import dataclass
+from typing import Optional
+
+from config import SEVERITY_ORDER
+
+
+@dataclass(frozen=True)
+class Rule:
+    category: str
+    severity: str
+
+
+def _norm(s: Optional[str]) -> str:
+    return (s or "").strip()
+
+
+def _event_is_error(event_type: str) -> bool:
+    return _norm(event_type).lower() == "error"
+
+
+def _event_is_warning(event_type: str) -> bool:
+    return _norm(event_type).lower() == "warning"
+
+
+def _event_is_info(event_type: str) -> bool:
+    return _norm(event_type).lower() == "info"
+
+
+def classify_event(code: str, event_type: str) -> Rule:
+    """
+    Devuelve Rule(category, severity) a partir del código y tipo (Info/Warning/Error).
+
+    Política:
+    - "severity" se define por familia, pero se ajusta por el tipo:
+      - si es Error y quedó INFO -> sube mínimo a MEDIO
+    - Familia 10.*: Supplies (rutina). Por defecto WARNING => MEDIO, ERROR => ALTO (ajustable).
+      - Subfamilia 10.23.* => Fuser kit (puede ser ALTO/CRITICO según tu criterio).
+    """
+    code = _norm(code)
+    et = _norm(event_type).lower()
+
+    # Defaults
+    category = "Other"
+    if _event_is_info(event_type):
+        severity = "INFO"
+    elif _event_is_warning(event_type):
+        severity = "MEDIO"
+    else:
+        severity = "MEDIO"
+
+    # ---------------------------
+    # Familias
+    # ---------------------------
+
+    # Firmware / corrupción / crash
+    if re.match(r"^(49)\.", code):
+        category, severity = "Firmware", "CRITICO"
+    elif re.match(r"^(98)\.", code):
+        category, severity = "Firmware", "CRITICO"
+
+    # Storage / formatter (según tu texto 33.*)
+    elif re.match(r"^(33)\.", code):
+        category, severity = "Storage/Formatter", "CRITICO"
+
+    # Supplies (10.*)
+    elif re.match(r"^(10)\.", code):
+        # Subfamilias importantes
+        if re.match(r"^10\.23\.", code):
+            # Fuser kit (según tu referencia)
+            category = "Fuser Kit (Supplies)"
+            # Severidad: si es error, ALTO. si es warning, MEDIO. (ajustable)
+            severity = "ALTO" if _event_is_error(event_type) else "MEDIO"
+        elif re.match(r"^10\.(00|01|02|03)\.", code):
+            category = "Toner Cartridge (Supplies)"
+            severity = "MEDIO" if _event_is_warning(event_type) else ("ALTO" if _event_is_error(event_type) else "INFO")
+        elif re.match(r"^10\.31\.", code):
+            category = "Toner Collection (Supplies)"
+            severity = "MEDIO" if _event_is_warning(event_type) else ("ALTO" if _event_is_error(event_type) else "INFO")
+        elif re.match(r"^10\.99\.", code):
+            category = "Supplies Installed"
+            severity = "INFO" if _event_is_info(event_type) else "MEDIO"
+        else:
+            category = "Supplies"
+            # Supplies en warning no debería ser rojo automáticamente
+            if _event_is_error(event_type):
+                severity = "ALTO"
+            elif _event_is_warning(event_type):
+                severity = "MEDIO"
+            else:
+                severity = "INFO"
+
+    # Jams
+    elif re.match(r"^(13)\.", code):
+        category, severity = "Jam/Paper", "ALTO"
+
+    # Tray / Pickup
+    elif re.match(r"^(60)\.", code):
+        category, severity = "Tray/Pickup", "ALTO"
+
+    # Misprint / paper mismatch / printing problems
+    elif re.match(r"^(41)\.", code):
+        category, severity = "Misprint/Paper", "MEDIO"
+
+    # System internal failures
+    elif re.match(r"^(42)\.", code):
+        category, severity = "System", "MEDIO"
+
+    # ADF / feeder
+    elif re.match(r"^(31)\.", code):
+        category, severity = "ADF/Feeder", "ALTO"
+
+    # Firmware upgrade process
+    elif re.match(r"^(99)\.", code):
+        category, severity = "Firmware/Upgrade", "MEDIO"
+
+    # USB / Accessory
+    elif re.match(r"^(40)\.", code):
+        category, severity = "USB/Accessory", "INFO"
+
+    # Heartbeat / Info
+    elif re.match(r"^(34)\.", code):
+        category, severity = "Heartbeat/Info", "INFO"
+
+    else:
+        # si es Warning/Error pero no matchea, MEDIO por defecto
+        if et in ("warning", "error"):
+            category, severity = "Other", "MEDIO"
+        else:
+            category, severity = "Other", "INFO"
+
+    # Asegurar mínimo MEDIO si es Error y quedó INFO
+    if _event_is_error(event_type) and severity == "INFO":
+        severity = "MEDIO"
+
+    # Validación defensiva
+    if severity not in SEVERITY_ORDER:
+        severity = "INFO" if _event_is_info(event_type) else "MEDIO"
+
+    return Rule(category=category, severity=severity)
+
+==========================================================================================
+# FILE: app/config.py
+==========================================================================================
+# app/config.py
+"""
+Configuración central:
+- Severidades
+- Colores
+- Política editable (policy.json)
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict
+
+from openpyxl.styles import PatternFill
+
+# =========================
+# Paths
+# =========================
+BASE_DIR = Path(__file__).resolve().parent
+POLICY_PATH = BASE_DIR / "policy.json"
+
+# =========================
+# Severidad
+# =========================
+SEVERITY_ORDER = {
+    "CRITICO": 3,
+    "ALTO": 2,
+    "MEDIO": 1,
+    "INFO": 0,
+}
+
+# =========================
+# Colores Excel
+# =========================
+FILL_HEADER = PatternFill("solid", fgColor="BDD7EE")
+FILL_CRIT   = PatternFill("solid", fgColor="FFC7CE")
+FILL_HIGH   = PatternFill("solid", fgColor="FFEB9C")
+FILL_MED    = PatternFill("solid", fgColor="C6EFCE")
+FILL_INFO   = PatternFill("solid", fgColor="D9E1F2")
+
+# =========================
+# Colores Streamlit (CSS)
+# =========================
+CSS_CRIT = "background-color: #ffc7ce;"
+CSS_HIGH = "background-color: #ffeb9c;"
+CSS_MED  = "background-color: #c6efce;"
+CSS_INFO = "background-color: #d9e1f2;"
+
+# =========================
+# Defaults de política
+# =========================
+DEFAULT_POLICY: Dict[str, Any] = {
+    "incidents": {
+        "window_minutes_default": 15,
+        "window_minutes_options": [10, 15, 30],
+    },
+    "ticket_policy": {
+        "jam_paper": {
+            "errors_threshold": 3,
+            "within_hours": 48,
+        },
+        "system_98": {
+            "reboot_threshold": 2,
+            "within_hours": 72,
+            "reboot_follow_minutes": 10,
+        },
+        "firmware_49": {
+            "any_single_suggests_ticket": True,
+            "repeat_threshold": 2,
+            "within_hours": 168,
+        },
+    },
+}
+
+# =========================
+# Helpers
+# =========================
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+_POLICY_CACHE: Dict[str, Any] | None = None
+
+
+def load_policy(force_reload: bool = False) -> Dict[str, Any]:
+    """
+    Carga policy.json si existe.
+    Si no existe o falla, usa DEFAULT_POLICY.
+    """
+    global _POLICY_CACHE
+
+    if _POLICY_CACHE is not None and not force_reload:
+        return _POLICY_CACHE
+
+    if not POLICY_PATH.exists():
+        _POLICY_CACHE = dict(DEFAULT_POLICY)
+        return _POLICY_CACHE
+
+    try:
+        raw = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("policy.json debe ser un objeto JSON")
+
+        merged = _deep_merge(DEFAULT_POLICY, raw)
+        _POLICY_CACHE = merged
+        return merged
+
+    except Exception:
+        _POLICY_CACHE = dict(DEFAULT_POLICY)
+        return _POLICY_CACHE
+
+==========================================================================================
+# FILE: app/excel_report.py
+==========================================================================================
+# Exportador Excel (openpyxl)
+# app/excel_report.py
+"""
+Generación del reporte Excel (openpyxl).
+
+Responsabilidad:
+- Crear el workbook
+- Hoja Resumen
+- Hoja Eventos
+- Hoja Incidentes
+- Aplicar formatos y colores
+- Devolver bytes para descarga
+
+No contiene lógica de clasificación ni de incidentes.
+"""
+
+import io
+from typing import Optional
+
+import pandas as pd
+from openpyxl import Workbook
+from openpyxl.styles import Font, Alignment
+from openpyxl.utils.dataframe import dataframe_to_rows
+
+from config import FILL_HEADER
+from styling import excel_fill_for_sev, safe_for_excel
+
+
+def make_excel_report(
+    df_events: pd.DataFrame,
+    df_incidents: Optional[pd.DataFrame] = None,
+) -> bytes:
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    header_font = Font(bold=True)
+    center = Alignment(vertical="top", wrap_text=True)
+
+    # ==================================================
+    # Hoja: Resumen
+    # ==================================================
+    ws = wb.create_sheet("Resumen")
+
+    total = len(df_events)
+    err = int((df_events["tipo"].str.lower() == "error").sum())
+    warn = int((df_events["tipo"].str.lower() == "warning").sum())
+    info = int((df_events["tipo"].str.lower() == "info").sum())
+
+    sev_counts = df_events.get("severidad", pd.Series([], dtype=str)).value_counts()
+
+    rows = [
+        ["Métrica", "Valor"],
+        ["Total eventos", total],
+        ["Errores", err],
+        ["Warnings", warn],
+        ["Info", info],
+    ]
+
+    for sev in ["CRITICO", "ALTO", "MEDIO", "INFO"]:
+        if sev in sev_counts:
+            rows.append([f"Severidad {sev}", int(sev_counts[sev])])
+
+    if df_incidents is not None and not df_incidents.empty:
+        rows.append(["Incidentes (Warn+Err)", int(len(df_incidents))])
+
+        if "Requiere técnico" in df_incidents.columns:
+            req = int((df_incidents["Requiere técnico"].astype(str).str.lower() == "sí").sum())
+            rows.append(["Incidentes con técnico sugerido", req])
+
+    for r_idx, r in enumerate(rows, start=1):
+        ws.append([safe_for_excel(x) for x in r])
+        if r_idx == 1:
+            for c in (1, 2):
+                cell = ws.cell(row=r_idx, column=c)
+                cell.font = header_font
+                cell.fill = FILL_HEADER
+                cell.alignment = center
+
+    ws.column_dimensions["A"].width = 40
+    ws.column_dimensions["B"].width = 22
+
+    # ==================================================
+    # Hoja: Eventos
+    # ==================================================
+    ws = wb.create_sheet("Eventos")
+
+    show_cols = [
+        "tipo",
+        "codigo",
+        "fecha",
+        "contador",
+        "firmware",
+        "categoria",
+        "severidad",
+        "incidente_id",
+        "ayuda",
+    ]
+
+    df_out = df_events.copy()
+    if "incidente_id" in df_out.columns:
+        df_out["incidente_id"] = pd.to_numeric(df_out["incidente_id"], errors="coerce").astype("Int64")
+
+    df_out = df_out[[c for c in show_cols if c in df_out.columns]]
+
+    for r_idx, row in enumerate(dataframe_to_rows(df_out, index=False, header=True), start=1):
+        ws.append([safe_for_excel(x) for x in row])
+
+        if r_idx == 1:
+            for c in range(1, len(df_out.columns) + 1):
+                cell = ws.cell(row=r_idx, column=c)
+                cell.font = header_font
+                cell.fill = FILL_HEADER
+                cell.alignment = center
+        else:
+            sev = df_out.iloc[r_idx - 2].get("severidad", "INFO")
+            fill = excel_fill_for_sev(sev)
+            for c in range(1, len(df_out.columns) + 1):
+                cell = ws.cell(row=r_idx, column=c)
+                cell.fill = fill
+                cell.alignment = center
+
+    widths = [12, 14, 22, 18, 18, 22, 12, 14, 80]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[chr(64 + i)].width = w
+
+    # ==================================================
+    # Hoja: Incidentes
+    # ==================================================
+    ws = wb.create_sheet("Incidentes")
+
+    if df_incidents is None or df_incidents.empty:
+        ws.append(["No se detectaron incidentes con los parámetros actuales."])
+    else:
+        inc = df_incidents.copy()
+
+        # Formatear fechas
+        for col in ("Inicio", "Fin"):
+            if col in inc.columns:
+                inc[col] = pd.to_datetime(inc[col], errors="coerce").dt.strftime("%d-%m-%Y %H:%M:%S")
+
+        for r_idx, row in enumerate(dataframe_to_rows(inc, index=False, header=True), start=1):
+            ws.append([safe_for_excel(x) for x in row])
+
+            if r_idx == 1:
+                for c in range(1, len(inc.columns) + 1):
+                    cell = ws.cell(row=r_idx, column=c)
+                    cell.font = header_font
+                    cell.fill = FILL_HEADER
+                    cell.alignment = center
+            else:
+                sev = inc.iloc[r_idx - 2].get("Severidad máx", "INFO")
+                fill = excel_fill_for_sev(sev)
+                for c in range(1, len(inc.columns) + 1):
+                    cell = ws.cell(row=r_idx, column=c)
+                    cell.fill = fill
+                    cell.alignment = center
+
+        for col in range(1, len(inc.columns) + 1):
+            ws.column_dimensions[chr(64 + col)].width = 26
+
+    # ==================================================
+    # Export
+    # ==================================================
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+==========================================================================================
+# FILE: app/incidents.py
+==========================================================================================
+# app/incidents.py
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Optional, Tuple, List
+
+import pandas as pd
+
+
+@dataclass
+class ServicePolicy:
+    """
+    Política para decidir si un INCIDENTE amerita sugerir técnico.
+
+    Regla principal:
+    - SOLO evaluar incidentes dentro de las últimas recency_hours (default 72h),
+      ancladas al último timestamp del log (max(fecha_dt)).
+    """
+    recency_hours: int = 72
+
+    require_severities: Tuple[str, ...] = ("CRITICO", "ALTO")
+    require_categories: Tuple[str, ...] = ("Firmware", "Storage/Formatter", "System")
+    conditional_categories: Tuple[str, ...] = ("Jam/Paper", "Misprint/Paper", "Tray/Pickup", "ADF/Feeder")
+
+    jam_min_events_to_require: int = 3
+    repeat_window_hours: int = 48
+
+    ignore_code_prefixes: Tuple[str, ...] = ("10.00.", "10.01.", "10.02.", "10.03.", "10.99.")
+    force_require_code_prefixes: Tuple[str, ...] = ("10.23.", "49.", "98.", "33.", "42.")
+
+
+def _to_dt(s: pd.Series) -> pd.Series:
+    return pd.to_datetime(s, errors="coerce")
+
+
+def _safe_int(x) -> Optional[int]:
+    try:
+        if pd.isna(x):
+            return None
+        return int(x)
+    except Exception:
+        return None
+
+
+def _code_starts_with(code: str, prefixes: Tuple[str, ...]) -> bool:
+    code = (code or "").strip()
+    return any(code.startswith(p) for p in prefixes)
+
+
+def build_incidents(df: pd.DataFrame, window_minutes: int) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Agrupa Warning/Error en incidentes según ventana temporal.
+    Devuelve:
+      - dfe: eventos con columna incidente_id
+      - inc: tabla resumen por incidente
+    """
+    if df is None or df.empty:
+        return (df.copy() if df is not None else pd.DataFrame()), pd.DataFrame()
+
+    dfe = df.copy()
+
+    dfe["fecha_dt"] = _to_dt(dfe.get("fecha_dt"))
+    if "contador_num" in dfe.columns:
+        dfe["contador_num"] = pd.to_numeric(dfe["contador_num"], errors="coerce")
+    else:
+        dfe["contador_num"] = pd.NA
+
+    dfe["tipo"] = dfe.get("tipo", "").fillna("").astype(str)
+    dfe["codigo"] = dfe.get("codigo", "").fillna("").astype(str)
+    dfe["categoria"] = dfe.get("categoria", "").fillna("").astype(str)
+    dfe["severidad"] = dfe.get("severidad", "").fillna("").astype(str)
+
+    if "sev_rank" not in dfe.columns:
+        sev_map = {"CRITICO": 3, "ALTO": 2, "MEDIO": 1, "INFO": 0}
+        dfe["sev_rank"] = dfe["severidad"].map(sev_map).fillna(0).astype(int)
+
+    dfe = dfe[dfe["fecha_dt"].notna()].sort_values("fecha_dt").reset_index(drop=True)
+
+    is_incident_event = dfe["tipo"].str.lower().isin(["warning", "error"])
+    dfe["incidente_id"] = pd.NA
+
+    sub = dfe[is_incident_event].copy()
+    if sub.empty:
+        return dfe, pd.DataFrame()
+
+    sub = sub.reset_index()  # 'index' = índice original en dfe
+
+    inc_id = 1
+    sub.loc[0, "incidente_id"] = inc_id
+
+    for i in range(1, len(sub)):
+        dt_prev = sub.loc[i - 1, "fecha_dt"]
+        dt_cur = sub.loc[i, "fecha_dt"]
+        if (dt_cur - dt_prev) <= timedelta(minutes=window_minutes):
+            sub.loc[i, "incidente_id"] = inc_id
+        else:
+            inc_id += 1
+            sub.loc[i, "incidente_id"] = inc_id
+
+    dfe.loc[sub["index"].values, "incidente_id"] = sub["incidente_id"].values
+
+    g = dfe[is_incident_event].groupby("incidente_id", dropna=True)
+
+    inc = pd.DataFrame({
+        "Incidente": g.size().index.astype(int),
+        "Inicio": g["fecha_dt"].min().values,
+        "Fin": g["fecha_dt"].max().values,
+        "Eventos (Warn+Err)": g.size().values,
+        "Errores": g.apply(lambda x: (x["tipo"].str.lower() == "error").sum()).values,
+        "Warnings": g.apply(lambda x: (x["tipo"].str.lower() == "warning").sum()).values,
+        "Severidad máx rank": g["sev_rank"].max().values,
+        "Categoría principal": g["categoria"].agg(lambda s: s.value_counts().index[0] if len(s) else "").values,
+        "Código top": g["codigo"].agg(lambda s: s.value_counts().index[0] if len(s) else "").values,
+        "Contador inicio": g["contador_num"].min().values,
+        "Contador fin": g["contador_num"].max().values,
+    }).sort_values("Inicio").reset_index(drop=True)
+
+    rev = {0: "INFO", 1: "MEDIO", 2: "ALTO", 3: "CRITICO"}
+    inc["Severidad máx"] = inc["Severidad máx rank"].map(rev).fillna("INFO")
+
+    inc["Impresiones desde incidente anterior"] = pd.NA
+    prev_last = None
+    for i in range(len(inc)):
+        first_counter = inc.loc[i, "Contador inicio"]
+        if pd.notna(first_counter) and prev_last is not None and pd.notna(prev_last):
+            inc.loc[i, "Impresiones desde incidente anterior"] = _safe_int(first_counter - prev_last)
+        prev_last = inc.loc[i, "Contador fin"]
+
+    inc["Duración (min)"] = (
+        (pd.to_datetime(inc["Fin"]) - pd.to_datetime(inc["Inicio"])) / pd.Timedelta(minutes=1)
+    ).round(1)
+
+    return dfe, inc
+
+
+def decide_service_needed(
+    df_events: pd.DataFrame,
+    df_incidents: pd.DataFrame,
+    policy: Optional[ServicePolicy] = None
+) -> pd.DataFrame:
+    """
+    Agrega a df_incidents:
+      - 'Requiere técnico' (Sí/No)
+      - 'Motivo'
+      - 'Recencia' (Reciente/Histórico)
+
+    Regla clave:
+    - SOLO evalúa incidentes dentro de las últimas policy.recency_hours horas,
+      usando como ancla el último timestamp del log.
+    """
+    if df_incidents is None or df_incidents.empty:
+        return df_incidents.copy() if df_incidents is not None else pd.DataFrame()
+
+    policy = policy or ServicePolicy()
+
+    inc = df_incidents.copy()
+    inc["Requiere técnico"] = "No"
+    inc["Motivo"] = ""
+    inc["Recencia"] = "Histórico"
+
+    anchor_dt = None
+    if df_events is not None and not df_events.empty and "fecha_dt" in df_events.columns:
+        anchor_dt = pd.to_datetime(df_events["fecha_dt"], errors="coerce").max()
+
+    inc["Inicio_dt"] = pd.to_datetime(inc["Inicio"], errors="coerce")
+    inc["Cat"] = inc["Categoría principal"].fillna("").astype(str)
+
+    cutoff_dt = None
+    if pd.notna(anchor_dt):
+        cutoff_dt = anchor_dt - timedelta(hours=int(policy.recency_hours))
+
+    window_repeat = timedelta(hours=policy.repeat_window_hours)
+
+    for i in range(len(inc)):
+        t0 = inc.loc[i, "Inicio_dt"]
+
+        # ---- Gate recencia (72h) ----
+        if cutoff_dt is not None and pd.notna(t0) and t0 < cutoff_dt:
+            inc.loc[i, "Recencia"] = "Histórico"
+            inc.loc[i, "Requiere técnico"] = "No"
+            inc.loc[i, "Motivo"] = f"Fuera de recencia (>{policy.recency_hours}h)"
+            continue
+
+        inc.loc[i, "Recencia"] = "Reciente"
+
+        sev = str(inc.loc[i, "Severidad máx"] or "").strip()
+        cat = str(inc.loc[i, "Cat"] or "").strip()
+        code_top = str(inc.loc[i, "Código top"] or "").strip()
+        events_count = _safe_int(inc.loc[i, "Eventos (Warn+Err)"]) or 0
+
+        reasons: List[str] = []
+
+        if _code_starts_with(code_top, policy.force_require_code_prefixes):
+            reasons.append(f"Código relevante ({code_top})")
+
+        if sev in policy.require_severities:
+            reasons.append(f"Severidad {sev}")
+
+        if cat in policy.require_categories:
+            reasons.append(f"Categoría {cat}")
+
+        if cat in policy.conditional_categories:
+            if cat == "Jam/Paper" and events_count >= policy.jam_min_events_to_require:
+                reasons.append(f"Atasco repetido (>= {policy.jam_min_events_to_require} eventos)")
+
+        if _code_starts_with(code_top, policy.ignore_code_prefixes) and not reasons:
+            inc.loc[i, "Requiere técnico"] = "No"
+            inc.loc[i, "Motivo"] = f"Consumible / rutinario ({code_top})"
+            continue
+
+        # Repetición SOLO contra incidentes recientes
+        if pd.notna(t0) and cat:
+            prev_same = inc.loc[: i - 1].copy()
+            prev_same = prev_same[
+                (prev_same["Cat"] == cat)
+                & (prev_same["Inicio_dt"].notna())
+                & (prev_same["Recencia"] == "Reciente")
+            ]
+            if not prev_same.empty:
+                t_prev = prev_same["Inicio_dt"].max()
+                if pd.notna(t_prev) and (t0 - t_prev) <= window_repeat:
+                    reasons.append(f"Repetición de {cat} en {policy.repeat_window_hours}h")
+
+        if reasons:
+            inc.loc[i, "Requiere técnico"] = "Sí"
+            inc.loc[i, "Motivo"] = " | ".join(reasons)
+        else:
+            inc.loc[i, "Requiere técnico"] = "No"
+            inc.loc[i, "Motivo"] = "Sin señales fuertes (dentro de recencia)"
+
+    inc = inc.drop(columns=["Inicio_dt", "Cat"], errors="ignore")
+    return inc
+
+==========================================================================================
+# FILE: app/parsing.py
+==========================================================================================
+# app/parsing.py
+from __future__ import annotations
+
+import io
+import re
+from typing import Optional
+
+import pandas as pd
+from dateutil import parser as dtparser
+
+
+# Encabezados esperados (pero toleramos variantes)
+COL_MAP = {
+    "Tipo de evento": "tipo",
+    "Código de evento": "codigo",
+    "Codigo de evento": "codigo",  # por si viene sin tilde
+    "Fecha de evento": "fecha",
+    "N.º total de impresiones": "contador",
+    "N° total de impresiones": "contador",
+    "Nº total de impresiones": "contador",
+    "Nro total de impresiones": "contador",
+    "Versión del firmware": "firmware",
+    "Version del firmware": "firmware",
+    "Ayuda": "ayuda",
+}
+
+
+def month_map_es(s: str) -> str:
+    """
+    Convierte meses en español abreviados para que dateutil los entienda.
+    Ej: '03-feb-2026 23:03:59' -> '03-feb-2026 23:03:59' (pero con feb->feb/ene->jan/etc)
+
+    Soporta: ene, feb, mar, abr, may, jun, jul, ago, sep, oct, nov, dic
+    """
+    m = {
+        "ene": "jan",
+        "feb": "feb",
+        "mar": "mar",
+        "abr": "apr",
+        "may": "may",
+        "jun": "jun",
+        "jul": "jul",
+        "ago": "aug",
+        "sep": "sep",
+        "oct": "oct",
+        "nov": "nov",
+        "dic": "dec",
+    }
+
+    def repl(match):
+        mon = match.group(1).lower()
+        return "-" + m.get(mon, mon) + "-"
+
+    return re.sub(r"-(ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)-", repl, s, flags=re.IGNORECASE)
+
+
+def parse_datetime_es(dt_str: str) -> Optional[pd.Timestamp]:
+    """
+    Parsea fechas tipo '03-feb-2026 23:03:59' con dayfirst=True.
+    Devuelve pd.Timestamp o None.
+    """
+    dt_str = (dt_str or "").strip()
+    if not dt_str:
+        return None
+
+    dt_str2 = month_map_es(dt_str)
+    try:
+        dt = dtparser.parse(dt_str2, dayfirst=True)
+        return pd.Timestamp(dt)
+    except Exception:
+        return None
+
+
+def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+
+    # rename por coincidencia exacta
+    rename = {k: v for k, v in COL_MAP.items() if k in df.columns}
+    df = df.rename(columns=rename)
+
+    # asegurar columnas mínimas
+    for c in ["tipo", "codigo", "fecha", "contador", "firmware", "ayuda"]:
+        if c not in df.columns:
+            df[c] = ""
+
+    return df
+
+
+def parse_pasted_table(text: str) -> pd.DataFrame:
+    """
+    Entrada: texto pegado desde el portal (tabulado con encabezados).
+    Salida: DataFrame con columnas normalizadas y parseadas:
+      - tipo, codigo, fecha, contador, firmware, ayuda
+      - fecha_dt (Timestamp)
+      - contador_num (float/Int coercible)
+    """
+    text = (text or "").strip()
+    if not text:
+        return pd.DataFrame()
+
+    # Leemos como TSV. dtype=str para evitar que pandas “adivine” tipos raros.
+    try:
+        df = pd.read_csv(io.StringIO(text), sep="\t", dtype=str, engine="python")
+    except Exception:
+        # fallback: algunos copiados vienen con múltiples espacios en vez de TAB
+        try:
+            df = pd.read_csv(io.StringIO(text), sep=r"\s{2,}", dtype=str, engine="python")
+        except Exception:
+            return pd.DataFrame()
+
+    df = _normalize_columns(df)
+
+    # Limpieza base
+    df["tipo"] = df["tipo"].fillna("").astype(str).str.strip()
+    df["codigo"] = df["codigo"].fillna("").astype(str).str.strip()
+    df["fecha"] = df["fecha"].fillna("").astype(str).str.strip()
+    df["firmware"] = df["firmware"].fillna("").astype(str).str.strip()
+    df["ayuda"] = df["ayuda"].fillna("").astype(str).str.strip()
+
+    # Parse fecha + contador
+    df["fecha_dt"] = df["fecha"].apply(parse_datetime_es)
+    df["contador_num"] = pd.to_numeric(df["contador"], errors="coerce")
+
+    # Filtrar basura (filas sin fecha válida)
+    df = df[df["fecha_dt"].notna()].copy()
+
+    # Orden temporal
+    df = df.sort_values("fecha_dt").reset_index(drop=True)
+
+    return df
+
+==========================================================================================
+# FILE: app/styling.py
+==========================================================================================
+# Estilos (Streamlit + Excel)
+# app/styling.py
+"""
+Estilos para Streamlit y Excel, más helpers para compatibilidad con openpyxl.
+"""
+
+from typing import List, Any
+
+import pandas as pd
+
+from config import (
+    CSS_CRIT, CSS_HIGH, CSS_MED, CSS_INFO,
+    FILL_CRIT, FILL_HIGH, FILL_MED, FILL_INFO,
+)
+
+
+def style_rows_by_sev(row) -> List[str]:
+    """
+    Para Streamlit: colorea toda la fila según la severidad.
+    Se usa con: df.style.apply(style_rows_by_sev, axis=1)
+    """
+    sev = row.get("severidad", "INFO")
+    if sev == "CRITICO":
+        css = CSS_CRIT
+    elif sev == "ALTO":
+        css = CSS_HIGH
+    elif sev == "MEDIO":
+        css = CSS_MED
+    else:
+        css = CSS_INFO
+    return [css] * len(row)
+
+
+def excel_fill_for_sev(sev: str):
+    """
+    Devuelve PatternFill según severidad.
+    """
+    if sev == "CRITICO":
+        return FILL_CRIT
+    if sev == "ALTO":
+        return FILL_HIGH
+    if sev == "MEDIO":
+        return FILL_MED
+    return FILL_INFO
+
+
+def safe_for_excel(v: Any):
+    """
+    Convierte valores pandas (pd.NA / NaT / NaN) a None para que openpyxl no explote.
+    También convierte numpy scalars a Python nativos.
+    """
+    # pd.isna cubre pd.NA, NaN, NaT
+    try:
+        if pd.isna(v):
+            return None
+    except Exception:
+        pass
+
+    # numpy -> python
+    try:
+        import numpy as np
+        if isinstance(v, (np.integer,)):
+            return int(v)
+        if isinstance(v, (np.floating,)):
+            return float(v)
+        if isinstance(v, (np.bool_,)):
+            return bool(v)
+    except Exception:
+        pass
+
+    return v
+
+==========================================================================================
+# FILE: app/summary.py
+==========================================================================================
+# Resumen narrativo automático
+# app/summary.py
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional
+
+import pandas as pd
+
+
+@dataclass
+class SummaryConfig:
+    """
+    Config del resumen narrativo.
+    """
+    window_minutes: int = 15
+    now: Optional[datetime] = None  # si no se pasa, usa datetime.now()
+
+
+def _fmt_dt(dt: Optional[pd.Timestamp]) -> str:
+    if dt is None or pd.isna(dt):
+        return "—"
+    try:
+        return pd.to_datetime(dt).strftime("%d-%m-%Y %H:%M:%S")
+    except Exception:
+        return str(dt)
+
+
+def _safe_int(x):
+    try:
+        if pd.isna(x):
+            return None
+        return int(x)
+    except Exception:
+        return None
+
+
+def build_narrative_summary(
+    df_events: pd.DataFrame,
+    df_incidents: pd.DataFrame,
+    window_minutes: int,
+) -> str:
+    """
+    Resumen textual para mostrar en Streamlit.
+
+    Requiere que df_events tenga:
+      - fecha_dt (datetime)
+      - tipo (str)
+      - codigo (str)
+      - contador_num (num)
+      - categoria (str)
+      - severidad (str)
+
+    df_incidents puede tener:
+      - 'Requiere técnico' (Sí/No)
+      - 'Motivo'
+    """
+    if df_events is None or df_events.empty:
+        return "No hay datos para analizar."
+
+    df = df_events.copy()
+    df["fecha_dt"] = pd.to_datetime(df["fecha_dt"], errors="coerce")
+    df = df[df["fecha_dt"].notna()].sort_values("fecha_dt")
+
+    first_event_dt = df["fecha_dt"].min()
+    last_event_dt = df["fecha_dt"].max()
+
+    ew = df[df["tipo"].str.lower().isin(["error", "warning"])].copy()
+    infos = df[df["tipo"].str.lower().eq("info")].copy()
+
+    last_ew_dt = ew["fecha_dt"].max() if not ew.empty else None
+    last_ew_code = None
+    last_ew_cat = None
+    last_ew_sev = None
+
+    if not ew.empty:
+        last_ew_row = ew.sort_values("fecha_dt").iloc[-1]
+        last_ew_code = (last_ew_row.get("codigo") or "").strip()
+        last_ew_cat = (last_ew_row.get("categoria") or "").strip()
+        last_ew_sev = (last_ew_row.get("severidad") or "").strip()
+
+    # Contador: impresiones posteriores al último W/E (si hay datos posteriores)
+    delta_prints = None
+    if last_ew_dt is not None:
+        after = df[df["fecha_dt"] > last_ew_dt].copy()
+        if not after.empty:
+            c0 = pd.to_numeric(ew.sort_values("fecha_dt").iloc[-1].get("contador_num"), errors="coerce")
+            c1 = pd.to_numeric(after["contador_num"].max(), errors="coerce")
+            if pd.notna(c0) and pd.notna(c1):
+                delta_prints = int(c1 - c0)
+
+    # ¿Hubo Info después del último W/E?
+    info_after = 0
+    if last_ew_dt is not None and not infos.empty:
+        info_after = int((infos["fecha_dt"] > last_ew_dt).sum())
+
+    # ¿Cuántos eventos totales?
+    total = len(df)
+    err = int((df["tipo"].str.lower() == "error").sum())
+    warn = int((df["tipo"].str.lower() == "warning").sum())
+    info = int((df["tipo"].str.lower() == "info").sum())
+
+    # Severidades
+    sev_counts = df.get("severidad", pd.Series([], dtype=str)).fillna("").value_counts()
+
+    # Incidentes
+    inc_count = int(len(df_incidents)) if df_incidents is not None and not df_incidents.empty else 0
+
+    # Tickets sugeridos (si existe la columna)
+    require_count = None
+    if df_incidents is not None and not df_incidents.empty and "Requiere técnico" in df_incidents.columns:
+        require_count = int((df_incidents["Requiere técnico"].astype(str).str.strip().str.lower() == "sí").sum())
+
+    lines = []
+    lines.append(f"Ventana de incidente: {window_minutes} min.")
+    lines.append(f"Rango del log: {_fmt_dt(first_event_dt)} → {_fmt_dt(last_event_dt)}.")
+    lines.append("")
+    lines.append("Resumen de volumen:")
+    lines.append(f"- Total eventos: {total}")
+    lines.append(f"- Error: {err} | Warning: {warn} | Info: {info}")
+
+    # severidad (si existe)
+    if not sev_counts.empty:
+        lines.append("")
+        lines.append("Severidad (conteo):")
+        for k in ["CRITICO", "ALTO", "MEDIO", "INFO"]:
+            if k in sev_counts.index:
+                lines.append(f"- {k}: {int(sev_counts[k])}")
+
+    lines.append("")
+    if ew.empty:
+        lines.append("✅ No se detectaron eventos Warning/Error en todo el rango del log.")
+    else:
+        lines.append(
+            f"Último Warning/Error: {_fmt_dt(last_ew_dt)} | Código {last_ew_code} | Categoría {last_ew_cat} | Severidad {last_ew_sev}"
+        )
+        lines.append(f"Incidentes detectados (Warn+Err): {inc_count}")
+
+        # ¿hubo más warning/error luego del último?
+        if last_ew_dt is not None and last_ew_dt < last_event_dt:
+            lines.append("✅ No hubo nuevos Warning/Error luego del último incidente dentro del rango del log.")
+        else:
+            lines.append("⚠️ El último Warning/Error coincide con el último evento del log (podría faltar data posterior).")
+
+        # continuidad del registro
+        if info_after > 0:
+            lines.append(f"✅ Continuidad: hubo {info_after} eventos Info posteriores al último Warning/Error.")
+        else:
+            lines.append("⚠️ Continuidad: no hay eventos Info posteriores al último Warning/Error (posible corte del export o equipo offline).")
+
+        # delta impresiones
+        if delta_prints is not None:
+            if delta_prints >= 0:
+                lines.append(f"📈 Estabilidad: ~{delta_prints} impresiones posteriores al último Warning/Error sin nuevas fallas detectadas.")
+            else:
+                lines.append("⚠️ El contador parece haber retrocedido (posible reset/cambio de equipo o dato inconsistente).")
+        else:
+            lines.append("ℹ️ No se pudo calcular 'impresiones desde la última falla' (faltan contadores válidos después del último W/E).")
+
+        # tickets sugeridos
+        if require_count is not None:
+            lines.append("")
+            lines.append("Acción sugerida (asistencia técnica):")
+            if require_count == 0:
+                lines.append("✅ Ningún incidente cumple criterios fuertes para técnico (según política actual).")
+            else:
+                lines.append(f"⚠️ {require_count} incidente(s) cumplen criterios para abrir ticket a técnico (según política actual).")
+                # mostrar el último que requiere técnico (si lo hay)
+                req = df_incidents[df_incidents["Requiere técnico"].astype(str).str.lower().eq("sí")].copy()
+                if not req.empty:
+                    last_req = req.sort_values("Inicio").iloc[-1]
+                    motivo = (last_req.get("Motivo") or "").strip()
+                    lines.append(f"- Último incidente con técnico sugerido: #{_safe_int(last_req.get('Incidente'))} | Motivo: {motivo or '—'}")
+
+    lines.append("")
+    lines.append("Puntos de atención:")
+    lines.append("- Si el log fue exportado hoy, el 'Último evento' debería estar cerca del momento de exportación.")
+    lines.append("- Si no hay actividad Info después del último Error/Warning, validar si el equipo quedó apagado o si el export quedó incompleto.")
+    lines.append("- Si el contador sube después del último incidente, es una señal fuerte de estabilidad operativa.")
+    lines.append("- Ajustaremos la política de 'Requiere técnico' para que refleje tu operación real (esto impacta el ticket automático).")
+
+    return "\n".join(lines)
+
+==========================================================================================
+# FILE: collect_repo_context.py
+==========================================================================================
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from datetime import datetime
+
+EXCLUDE_DIRS = {
+    ".git", ".venv", "venv", "env",
+    "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".idea", ".vscode",
+    "dist", "build", ".ruff_cache",
+}
+EXCLUDE_SUFFIX = {".pyc", ".pyo", ".pyd", ".dll", ".exe"}
+INCLUDE_TEXT_SUFFIX = {".py", ".txt", ".md", ".json", ".toml", ".yml", ".yaml", ".ini"}
+
+# patrones simples para redacción (opcional)
+SECRET_PATTERNS = [
+    # JSON style: "password": "***REDACTED***"
+    (re.compile(r'("password"\s*:\s*)"(.*?)"', re.IGNORECASE), r'\1"***REDACTED***"'),
+    (re.compile(r'("pass"\s*:\s*)"(.*?)"', re.IGNORECASE), r'\1"***REDACTED***"'),
+    (re.compile(r'("token"\s*:\s*)"(.*?)"', re.IGNORECASE), r'\1"***REDACTED***"'),
+    (re.compile(r'("api[_-]?key"\s*:\s*)"(.*?)"', re.IGNORECASE), r'\1"***REDACTED***"'),
+    # INI/env style: PASSWORD=...
+    (re.compile(r'^(password|pass|token|api[_-]?key)\s*=\s*(.+)$', re.IGNORECASE | re.MULTILINE), r'\1=***REDACTED***'),
+]
+
+def should_skip_dir(name: str) -> bool:
+    return name in EXCLUDE_DIRS
+
+def should_skip_file(p: Path) -> bool:
+    if p.suffix.lower() in EXCLUDE_SUFFIX:
+        return True
+    # evita binarios grandes
+    if p.suffix.lower() not in INCLUDE_TEXT_SUFFIX and p.stat().st_size > 2_000_000:
+        return True
+    return False
+
+def iter_files(root: Path) -> list[Path]:
+    out: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not should_skip_dir(d)]
+        dp = Path(dirpath)
+        for fn in filenames:
+            p = dp / fn
+            try:
+                if should_skip_file(p):
+                    continue
+            except FileNotFoundError:
+                continue
+            out.append(p)
+    return sorted(out)
+
+def make_tree(root: Path) -> str:
+    lines: list[str] = []
+    root = root.resolve()
+
+    def walk(d: Path, prefix: str = ""):
+        items = []
+        try:
+            for x in d.iterdir():
+                if x.name in EXCLUDE_DIRS:
+                    continue
+                items.append(x)
+        except Exception:
+            return
+
+        items.sort(key=lambda x: (x.is_file(), x.name.lower()))
+
+        for i, item in enumerate(items):
+            is_last = i == len(items) - 1
+            branch = "└── " if is_last else "├── "
+            rel = item.relative_to(root)
+            if item.is_dir():
+                lines.append(f"{prefix}{branch}{rel}/")
+                walk(item, prefix + ("    " if is_last else "│   "))
+            else:
+                try:
+                    size = item.stat().st_size
+                except Exception:
+                    size = 0
+                lines.append(f"{prefix}{branch}{rel} ({size} bytes)")
+
+    lines.append(f"{root.name}/")
+    walk(root)
+    return "\n".join(lines) + "\n"
+
+def redact_text(text: str) -> str:
+    for pat, repl in SECRET_PATTERNS:
+        text = pat.sub(repl, text)
+    return text
+
+def concat_py_files(root: Path, files: list[Path], out_txt: Path, redact: bool) -> None:
+    root = root.resolve()
+    with out_txt.open("w", encoding="utf-8") as out:
+        out.write(f"# Repo: {root}\n")
+        out.write(f"# Generated: {datetime.now().isoformat(timespec='seconds')}\n\n")
+        for p in files:
+            if p.suffix.lower() != ".py":
+                continue
+            rel = p.resolve().relative_to(root)
+            out.write("\n" + "=" * 90 + "\n")
+            out.write("# FILE: " + str(rel).replace("\\", "/") + "\n")
+            out.write("=" * 90 + "\n")
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except Exception as e:
+                out.write(f"# [ERROR reading file: {e}]\n")
+                continue
+            if redact:
+                text = redact_text(text)
+            out.write(text)
+            if not text.endswith("\n"):
+                out.write("\n")
+
+def run_cmd(cmd: list[str]) -> str:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        s = (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
+        return s.strip() + "\n"
+    except Exception as e:
+        return f"[ERROR] {cmd}: {e}\n"
+
+def zip_dir(src: Path, zip_path: Path) -> None:
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        for p in src.rglob("*"):
+            if p.is_file():
+                z.write(p, p.relative_to(src))
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--include-py", action="store_true", help="Concatena todos los .py en all_py.txt")
+    ap.add_argument("--pip-freeze", action="store_true", help="Guarda pip freeze")
+    ap.add_argument("--git", action="store_true", help="Guarda branch/commit/status si hay git")
+    ap.add_argument("--redact", action="store_true", help="Redacta secretos simples en all_py.txt")
+    ap.add_argument("--out", default="_context_repo", help="Carpeta de salida")
+    args = ap.parse_args()
+
+    root = Path.cwd()
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # tree
+    (out_dir / "tree.txt").write_text(make_tree(root), encoding="utf-8")
+
+    # archivos “clave”
+    for name in ("requirements.txt", "pyproject.toml", "poetry.lock", "Pipfile", "Pipfile.lock", "README.md"):
+        p = root / name
+        if p.exists() and p.is_file():
+            (out_dir / name).write_bytes(p.read_bytes())
+
+    # python info
+    (out_dir / "python.txt").write_text(
+        f"python_exe={sys.executable}\npython_version={sys.version}\nplatform={sys.platform}\n",
+        encoding="utf-8",
+    )
+
+    # pip freeze
+    if args.pip_freeze:
+        (out_dir / "pip_freeze.txt").write_text(run_cmd([sys.executable, "-m", "pip", "freeze"]), encoding="utf-8")
+
+    # git info
+    if args.git:
+        (out_dir / "git_branch.txt").write_text(run_cmd(["git", "branch", "--show-current"]), encoding="utf-8")
+        (out_dir / "git_head.txt").write_text(run_cmd(["git", "rev-parse", "HEAD"]), encoding="utf-8")
+        (out_dir / "git_status.txt").write_text(run_cmd(["git", "status"]), encoding="utf-8")
+
+    files = iter_files(root)
+
+    if args.include_py:
+        concat_py_files(root, files, out_dir / "all_py.txt", redact=args.redact)
+
+    # zip
+    zip_path = Path(f"{out_dir.name}.zip")
+    if zip_path.exists():
+        zip_path.unlink()
+    zip_dir(out_dir, zip_path)
+
+    print(f"[OK] {out_dir}/")
+    print(f"[OK] {zip_path}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+#python collect_repo_context.py --include-py --pip-freeze --git --redact
+
+==========================================================================================
+# FILE: create_structure.py
+==========================================================================================
+# create_structure.py
+from pathlib import Path
+
+root = Path("app")
+root.mkdir(parents=True, exist_ok=True)
+
+files = [
+    "app.py",
+    "config.py",
+    "parsing.py",
+    "classification.py",
+    "incidents.py",
+    "summary.py",
+    "excel_report.py",
+    "styling.py",
+]
+
+headers = {
+    "app.py": "# Streamlit UI (orquestación)\n",
+    "config.py": "# Constantes / configuración\n",
+    "parsing.py": "# Parseo de tabla pegada + fechas\n",
+    "classification.py": "# Reglas de clasificación (código -> categoría/severidad)\n",
+    "incidents.py": "# Construcción de incidentes (agrupación por ventana)\n",
+    "summary.py": "# Resumen narrativo automático\n",
+    "excel_report.py": "# Exportador Excel (openpyxl)\n",
+    "styling.py": "# Estilos (Streamlit + Excel)\n",
+}
+
+for f in files:
+    p = root / f
+    if not p.exists():
+        p.write_text("", encoding="utf-8")
+    if p.read_text(encoding="utf-8").strip() == "":
+        p.write_text(headers[f], encoding="utf-8")
+
+print(f"OK -> Estructura creada en ./{root}")
+
+==========================================================================================
+# FILE: legacy/app.py
+==========================================================================================
+import io
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, date
+from typing import Optional, List, Dict, Tuple
+
+import pandas as pd
+import streamlit as st
+from dateutil import parser as dtparser
+
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils.dataframe import dataframe_to_rows
+
+
+# =========================
+# Config
+# =========================
+INCIDENT_WINDOWS_MIN = [10, 15, 30]
+
+SEVERITY_ORDER = {"CRITICO": 3, "ALTO": 2, "MEDIO": 1, "INFO": 0}
+
+# Colores (Excel + tabla)
+FILL_RED = PatternFill("solid", fgColor="FFF2CC")  # suave: podés ajustar
+FILL_CRIT = PatternFill("solid", fgColor="FFC7CE")  # rojo suave
+FILL_HIGH = PatternFill("solid", fgColor="FFEB9C")  # naranja suave
+FILL_MED  = PatternFill("solid", fgColor="C6EFCE")  # verde suave (para medio lo dejamos verdoso claro)
+FILL_INFO = PatternFill("solid", fgColor="D9E1F2")  # azul gris
+
+# Para streamlit dataframe styler (CSS)
+CSS_CRIT = "background-color: #ffc7ce;"
+CSS_HIGH = "background-color: #ffeb9c;"
+CSS_MED  = "background-color: #c6efce;"
+CSS_INFO = "background-color: #d9e1f2;"
+
+
+@dataclass
+class Rule:
+    category: str
+    severity: str
+
+
+def month_map_es(s: str) -> str:
+    """
+    Convierte '03-feb-2026 23:03:59' a '03-Feb-2026 23:03:59' (o a numero)
+    Soporta: ene, feb, mar, abr, may, jun, jul, ago, sep, oct, nov, dic
+    """
+    m = {
+        "ene": "jan", "feb": "feb", "mar": "mar", "abr": "apr", "may": "may", "jun": "jun",
+        "jul": "jul", "ago": "aug", "sep": "sep", "oct": "oct", "nov": "nov", "dic": "dec",
+    }
+    # reemplaza -ene- por -jan-
+    def repl(match):
+        mon = match.group(1).lower()
+        return "-" + m.get(mon, mon) + "-"
+    return re.sub(r"-(ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)-", repl, s, flags=re.IGNORECASE)
+
+
+def parse_datetime_es(dt_str: str) -> Optional[datetime]:
+    dt_str = (dt_str or "").strip()
+    if not dt_str:
+        return None
+    dt_str2 = month_map_es(dt_str)
+    # dayfirst=True por formato 03-feb-2026
+    try:
+        return dtparser.parse(dt_str2, dayfirst=True)
+    except Exception:
+        return None
+
+
+def classify_event(code: str, event_type: str) -> Rule:
+    """
+    Regla base por familia de código + tipo de evento.
+    Ajustable.
+    """
+    code = (code or "").strip()
+
+    # default
+    category = "Other"
+    severity = "INFO" if (event_type or "").strip().lower() == "info" else "MEDIO"
+
+    # familias críticas
+    if re.match(r"^(49)\.", code):
+        category, severity = "Firmware", "CRITICO"
+    elif re.match(r"^(98)\.", code):
+        category, severity = "Firmware", "CRITICO"
+    elif re.match(r"^(33)\.", code):
+        category, severity = "Storage/Formatter", "CRITICO"
+    elif re.match(r"^(10)\.", code):
+        category, severity = "Fuser", "CRITICO"
+    elif re.match(r"^(13)\.", code):
+        category, severity = "Jam/Paper", "ALTO"
+    elif re.match(r"^(60)\.", code):
+        category, severity = "Tray/Pickup", "ALTO"
+    elif re.match(r"^(41)\.", code):
+        category, severity = "Misprint/Paper", "MEDIO"
+    elif re.match(r"^(42)\.", code):
+        category, severity = "System", "MEDIO"
+    elif re.match(r"^(31)\.", code):
+        category, severity = "ADF/Feeder", "ALTO"
+    elif re.match(r"^(99)\.", code):
+        category, severity = "Firmware/Upgrade", "MEDIO"
+    elif re.match(r"^(40)\.", code):
+        category, severity = "USB/Accessory", "INFO"
+    elif re.match(r"^(34)\.", code):
+        category, severity = "Heartbeat/Info", "INFO"
+    else:
+        # si es Warning/Error pero no matchea, marcamos como MEDIO por defecto
+        if (event_type or "").strip().lower() in ("warning", "error"):
+            category, severity = "Other", "MEDIO"
+
+    # Si el tipo es Error y venía INFO, subimos a MEDIO mínimo
+    if (event_type or "").strip().lower() == "error" and severity == "INFO":
+        severity = "MEDIO"
+
+    return Rule(category=category, severity=severity)
+
+
+def parse_pasted_table(text: str) -> pd.DataFrame:
+    """
+    Espera texto tabulado con encabezados:
+    Tipo de evento | Código de evento | Fecha de evento | N.º total de impresiones | Versión del firmware | Ayuda
+    """
+    text = (text or "").strip()
+    if not text:
+        return pd.DataFrame()
+
+    # pandas read_csv con separador TAB
+    df = pd.read_csv(io.StringIO(text), sep="\t", dtype=str)
+    df.columns = [c.strip() for c in df.columns]
+
+    # Normalizar nombres esperados (si cambian mínimamente)
+    col_map = {
+        "Tipo de evento": "tipo",
+        "Código de evento": "codigo",
+        "Fecha de evento": "fecha",
+        "N.º total de impresiones": "contador",
+        "Versión del firmware": "firmware",
+        "Ayuda": "ayuda",
+    }
+    # aplicar mapping por match exacto
+    df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
+
+    # columnas mínimas
+    for c in ["tipo", "codigo", "fecha", "contador", "firmware", "ayuda"]:
+        if c not in df.columns:
+            df[c] = ""
+
+    # parse fecha + contador
+    df["fecha_dt"] = df["fecha"].apply(parse_datetime_es)
+    df["contador_num"] = pd.to_numeric(df["contador"], errors="coerce")
+
+    # limpieza
+    df["tipo"] = df["tipo"].fillna("").str.strip()
+    df["codigo"] = df["codigo"].fillna("").str.strip()
+    df["firmware"] = df["firmware"].fillna("").str.strip()
+    df["ayuda"] = df["ayuda"].fillna("").astype(str).str.strip()
+
+    # descartar filas sin fecha (si hubiera basura)
+    df = df[df["fecha_dt"].notna()].copy()
+    df = df.sort_values("fecha_dt").reset_index(drop=True)
+
+    # clasificar
+    rules = df.apply(lambda r: classify_event(r["codigo"], r["tipo"]), axis=1)
+    df["categoria"] = [x.category for x in rules]
+    df["severidad"] = [x.severity for x in rules]
+    df["sev_rank"] = df["severidad"].map(SEVERITY_ORDER).fillna(0).astype(int)
+
+    return df
+
+
+def build_incidents(df: pd.DataFrame, window_minutes: int) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Incidentes se forman con filas tipo Warning/Error.
+    Regla: si entre un Warning/Error y el siguiente Warning/Error pasan <= window_minutes, mismo incidente.
+    """
+    if df.empty:
+        return df.copy(), pd.DataFrame()
+
+    dfe = df.copy()
+
+    is_incident_event = dfe["tipo"].str.lower().isin(["warning", "error"])
+    dfe["incidente_id"] = pd.NA
+
+    sub = dfe[is_incident_event].copy()
+    if sub.empty:
+        # No hay incidentes: devolvemos sin incidentes
+        return dfe, pd.DataFrame()
+
+    sub = sub.sort_values("fecha_dt").reset_index()
+
+    inc_id = 1
+    sub.loc[0, "incidente_id"] = inc_id
+    for i in range(1, len(sub)):
+        dt_prev = sub.loc[i - 1, "fecha_dt"]
+        dt_cur = sub.loc[i, "fecha_dt"]
+        if dt_cur - dt_prev <= timedelta(minutes=window_minutes):
+            sub.loc[i, "incidente_id"] = inc_id
+        else:
+            inc_id += 1
+            sub.loc[i, "incidente_id"] = inc_id
+
+    # asignar al df original
+    dfe.loc[sub["index"].values, "incidente_id"] = sub["incidente_id"].values
+
+    # resumen incidentes
+    g = dfe[is_incident_event].groupby("incidente_id", dropna=True)
+
+    inc = pd.DataFrame({
+        "Incidente": g.size().index.astype(int),
+        "Inicio": g["fecha_dt"].min().values,
+        "Fin": g["fecha_dt"].max().values,
+        "Eventos (Warn+Err)": g.size().values,
+        "Errores": g.apply(lambda x: (x["tipo"].str.lower() == "error").sum()).values,
+        "Warnings": g.apply(lambda x: (x["tipo"].str.lower() == "warning").sum()).values,
+        "Severidad máx": g["sev_rank"].max().values,
+        "Categoría principal": g["categoria"].agg(lambda s: s.value_counts().index[0]).values,
+        "Código top": g["codigo"].agg(lambda s: s.value_counts().index[0]).values,
+        "Contador inicio": g["contador_num"].min().values,
+        "Contador fin": g["contador_num"].max().values,
+    })
+
+    # mapear severidad máx rank -> label
+    rev = {v: k for k, v in SEVERITY_ORDER.items()}
+    inc["Severidad máx"] = inc["Severidad máx"].map(rev).fillna("INFO")
+
+    # Impresiones desde el incidente anterior (usa contador fin previo)
+    inc = inc.sort_values("Inicio").reset_index(drop=True)
+    inc["Impresiones desde incidente anterior"] = None
+    prev_last = None
+    for i in range(len(inc)):
+        first_counter = inc.loc[i, "Contador inicio"]
+        if pd.notna(first_counter) and prev_last is not None and pd.notna(prev_last):
+            inc.loc[i, "Impresiones desde incidente anterior"] = int(first_counter - prev_last)
+        prev_last = inc.loc[i, "Contador fin"]
+
+    # duración
+    inc["Duración (min)"] = ((inc["Fin"] - inc["Inicio"]) / pd.Timedelta(minutes=1)).round(1)
+
+    return dfe, inc
+
+
+def style_rows_by_sev(row) -> List[str]:
+    sev = row.get("severidad", "INFO")
+    if sev == "CRITICO":
+        css = CSS_CRIT
+    elif sev == "ALTO":
+        css = CSS_HIGH
+    elif sev == "MEDIO":
+        css = CSS_MED
+    else:
+        css = CSS_INFO
+    return [css] * len(row)
+
+
+def excel_fill_for_sev(sev: str) -> PatternFill:
+    if sev == "CRITICO":
+        return FILL_CRIT
+    if sev == "ALTO":
+        return FILL_HIGH
+    if sev == "MEDIO":
+        return FILL_MED
+    return FILL_INFO
+
+def safe_for_excel(v):
+    """
+    Convierte valores pandas (pd.NA / NaT) a None para que openpyxl no explote.
+    También convierte numpy scalars a Python nativos.
+    """
+    try:
+        # pd.isna cubre pd.NA, NaN, NaT
+        if pd.isna(v):
+            return None
+    except Exception:
+        pass
+
+    # convertir numpy -> python
+    try:
+        import numpy as np
+        if isinstance(v, (np.integer,)):
+            return int(v)
+        if isinstance(v, (np.floating,)):
+            return float(v)
+        if isinstance(v, (np.bool_,)):
+            return bool(v)
+    except Exception:
+        pass
+
+    return v
+
+
+
+def make_excel_report(df_events: pd.DataFrame, df_inc: pd.DataFrame) -> bytes:
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    header_font = Font(bold=True)
+    header_fill = PatternFill("solid", fgColor="BDD7EE")
+    center = Alignment(vertical="top", wrap_text=True)
+
+    # -----------------
+    # Hoja Resumen
+    # -----------------
+    ws = wb.create_sheet("Resumen")
+
+    total = len(df_events)
+    err = (df_events["tipo"].str.lower() == "error").sum()
+    warn = (df_events["tipo"].str.lower() == "warning").sum()
+    info = (df_events["tipo"].str.lower() == "info").sum()
+
+    crit = (df_events["severidad"] == "CRITICO").sum()
+    high = (df_events["severidad"] == "ALTO").sum()
+    med = (df_events["severidad"] == "MEDIO").sum()
+    infsev = (df_events["severidad"] == "INFO").sum()
+
+    rows = [
+        ["Métrica", "Valor"],
+        ["Total eventos", int(total)],
+        ["Errores", int(err)],
+        ["Warnings", int(warn)],
+        ["Info", int(info)],
+        ["CRITICO", int(crit)],
+        ["ALTO", int(high)],
+        ["MEDIO", int(med)],
+        ["INFO", int(infsev)],
+        ["Incidentes (Warn+Err)", int(len(df_inc)) if not df_inc.empty else 0],
+    ]
+
+    for r in rows:
+        ws.append(r)
+
+    # formato header
+    ws["A1"].font = header_font
+    ws["B1"].font = header_font
+    ws["A1"].fill = header_fill
+    ws["B1"].fill = header_fill
+    ws.column_dimensions["A"].width = 34
+    ws.column_dimensions["B"].width = 28
+
+    # Top códigos
+    ws.append([])
+    ws.append(["Top códigos (Error+Warning)", "Cantidad"])
+    ws["A13"].font = header_font
+    ws["B13"].font = header_font
+    ws["A13"].fill = header_fill
+    ws["B13"].fill = header_fill
+
+    top = df_events[df_events["tipo"].str.lower().isin(["error", "warning"])] \
+        .groupby("codigo").size().sort_values(ascending=False).head(10)
+
+    for code, cnt in top.items():
+        ws.append([code, int(cnt)])
+
+    # -----------------
+    # Hoja Eventos
+    # -----------------
+    ws = wb.create_sheet("Eventos")
+
+    show_cols = [
+        "tipo", "codigo", "fecha", "contador", "firmware", "categoria", "severidad", "incidente_id", "ayuda"
+    ]
+    df_out = df_events.copy()
+    df_out["incidente_id"] = pd.to_numeric(df_out["incidente_id"], errors="coerce").astype("Int64")
+    df_out = df_out[show_cols].copy()
+
+    for r_idx, row in enumerate(dataframe_to_rows(df_out, index=False, header=True), start=1):
+        ws.append([safe_for_excel(x) for x in row])
+        if r_idx == 1:
+            for c in range(1, len(show_cols) + 1):
+                cell = ws.cell(row=r_idx, column=c)
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.alignment = center
+        else:
+            sev = df_out.iloc[r_idx - 2]["severidad"]
+            fill = excel_fill_for_sev(sev)
+            for c in range(1, len(show_cols) + 1):
+                cell = ws.cell(row=r_idx, column=c)
+                cell.fill = fill
+                cell.alignment = center
+
+    widths = [14, 12, 22, 18, 18, 18, 12, 12, 70]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[chr(64 + i)].width = w
+
+    # -----------------
+    # Hoja Incidentes
+    # -----------------
+    ws = wb.create_sheet("Incidentes")
+    if df_inc.empty:
+        ws.append(["No se detectaron incidentes con los parámetros actuales."])
+    else:
+        inc = df_inc.copy()
+        # Formateo de datetime
+        inc["Inicio"] = pd.to_datetime(inc["Inicio"]).dt.strftime("%d-%m-%Y %H:%M:%S")
+        inc["Fin"] = pd.to_datetime(inc["Fin"]).dt.strftime("%d-%m-%Y %H:%M:%S")
+
+        for r_idx, row in enumerate(dataframe_to_rows(inc, index=False, header=True), start=1):
+            ws.append([safe_for_excel(x) for x in row])
+            if r_idx == 1:
+                for c in range(1, len(inc.columns) + 1):
+                    cell = ws.cell(row=r_idx, column=c)
+                    cell.font = header_font
+                    cell.fill = header_fill
+                    cell.alignment = center
+            else:
+                sev = inc.iloc[r_idx - 2]["Severidad máx"]
+                fill = excel_fill_for_sev(sev)
+                for c in range(1, len(inc.columns) + 1):
+                    cell = ws.cell(row=r_idx, column=c)
+                    cell.fill = fill
+                    cell.alignment = center
+
+        for col in range(1, len(inc.columns) + 1):
+            ws.column_dimensions[chr(64 + col)].width = 24
+
+    # export bytes
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+def build_narrative_summary(df_events: pd.DataFrame, df_inc: pd.DataFrame, window_minutes: int) -> str:
+    if df_events.empty:
+        return "No hay datos para analizar."
+
+    last_event_dt = df_events["fecha_dt"].max()
+    first_event_dt = df_events["fecha_dt"].min()
+
+    ew = df_events[df_events["tipo"].str.lower().isin(["error", "warning"])].copy()
+    infos = df_events[df_events["tipo"].str.lower().eq("info")].copy()
+
+    last_ew_dt = ew["fecha_dt"].max() if not ew.empty else None
+    last_ew_code = None
+    if not ew.empty:
+        last_ew_row = ew.sort_values("fecha_dt").iloc[-1]
+        last_ew_code = last_ew_row["codigo"]
+
+    # Contador: evolución después del último error/warning
+    delta_prints = None
+    if last_ew_dt is not None:
+        after = df_events[df_events["fecha_dt"] > last_ew_dt].copy()
+        if not after.empty:
+            c0 = pd.to_numeric(ew.sort_values("fecha_dt").iloc[-1]["contador_num"], errors="coerce")
+            c1 = pd.to_numeric(after["contador_num"].max(), errors="coerce")
+            if pd.notna(c0) and pd.notna(c1):
+                delta_prints = int(c1 - c0)
+
+    # ¿Hubo actividad Info después del último E/W?
+    info_after = 0
+    if last_ew_dt is not None:
+        info_after = int((infos["fecha_dt"] > last_ew_dt).sum())
+
+    lines = []
+    lines.append(f"Ventana de incidente: {window_minutes} min.")
+    lines.append(
+        f"Rango del log: {first_event_dt.strftime('%d-%m-%Y %H:%M:%S')} → {last_event_dt.strftime('%d-%m-%Y %H:%M:%S')}."
+    )
+
+    if ew.empty:
+        lines.append("✅ No se detectaron eventos Warning/Error en todo el rango del log.")
+    else:
+        lines.append(f"Último Warning/Error: {last_ew_dt.strftime('%d-%m-%Y %H:%M:%S')} (código {last_ew_code}).")
+        lines.append(f"Incidentes detectados (Warn+Err): {len(df_inc) if not df_inc.empty else 0}.")
+
+        if last_ew_dt < last_event_dt:
+            lines.append("✅ No hubo nuevos Warning/Error luego del último incidente dentro del rango del log.")
+        else:
+            lines.append("⚠️ El último Warning/Error coincide con el último evento del log (podría faltar data posterior).")
+
+        if info_after > 0:
+            lines.append(
+                f"Se registraron {info_after} eventos Info posteriores al último Warning/Error (continuidad de registro probable)."
+            )
+        else:
+            lines.append("⚠️ No hay eventos Info posteriores al último Warning/Error (posible corte del log/export o equipo offline).")
+
+        if delta_prints is not None:
+            if delta_prints >= 0:
+                lines.append(
+                    f"Contador: ~{delta_prints} impresiones posteriores al último Warning/Error sin nuevas fallas detectadas."
+                )
+            else:
+                lines.append("⚠️ El contador parece haber retrocedido (posible reset/cambio de equipo o dato inconsistente).")
+        else:
+            lines.append("ℹ️ No se pudo calcular 'impresiones desde la última falla' (faltan contadores válidos después del último E/W).")
+
+    lines.append("")
+    lines.append("Puntos de atención:")
+    lines.append("- Si el log fue exportado hoy, el 'Último evento' debería estar cerca del momento de exportación.")
+    lines.append("- Si no hay actividad Info después del último Error/Warning, validar si el equipo quedó apagado o si el export quedó incompleto.")
+    lines.append("- Si el contador sube después del último incidente, es señal fuerte de estabilidad operativa.")
+
+    return "\n".join(lines)
+
+
+# =========================
+# UI
+# =========================
+st.set_page_config(page_title="Analizador de fallas de impresora", layout="wide")
+
+st.title("Analizador de fallas de impresora (logs)")
+
+with st.expander("Pegá el texto aquí (tal cual lo copia el botón)"):
+    sample = "Tipo de evento\tCódigo de evento\tFecha de evento\tN.º total de impresiones\tVersión del firmware\tAyuda\n" \
+             "Error\t10.23.15\t20-ene-2026 15:47:06\t44101\t2509087_000074\tThe fuser is either not installed...\n"
+    text = st.text_area("Texto pegado (TAB)", height=260, value="", placeholder=sample)
+
+colA, colB, colC = st.columns([1, 1, 2])
+with colA:
+    window = st.select_slider(
+        "Ventana para agrupar incidentes (min)",
+        options=INCIDENT_WINDOWS_MIN,
+        value=15
+    )
+with colB:
+    st.caption("Se agrupan Warning+Error si la separación entre eventos es <= ventana.")
+with colC:
+    run = st.button("Analizar", type="primary", use_container_width=True)
+
+if run:
+    df = parse_pasted_table(text)
+
+    if df.empty:
+        st.error("No pude parsear la tabla. Verificá que esté pegada con TAB y con encabezados.")
+        st.stop()
+
+    df2, incidents = build_incidents(df, window_minutes=window)
+    summary = build_narrative_summary(df2, incidents, window_minutes=window)
+    st.subheader("Resumen automático")
+    st.text(summary)
+    st.divider()
+
+
+    # KPIs
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Eventos", len(df2))
+    c2.metric("Errores", int((df2["tipo"].str.lower() == "error").sum()))
+    c3.metric("Warnings", int((df2["tipo"].str.lower() == "warning").sum()))
+    c4.metric("Incidentes", int(len(incidents)) if not incidents.empty else 0)
+    if not incidents.empty and incidents["Impresiones desde incidente anterior"].notna().any():
+        # mostramos promedio de impresiones entre incidentes (ignorando NaN)
+        avg_delta = incidents["Impresiones desde incidente anterior"].dropna().astype(float).mean()
+        c5.metric("Prom. impresiones entre incidentes", f"{avg_delta:,.0f}".replace(",", "."))
+    else:
+        c5.metric("Prom. impresiones entre incidentes", "—")
+
+    st.divider()
+
+    # Gráficos
+    left, right = st.columns([1, 1])
+
+    # barras por categoría (Error+Warning)
+    ew = df2[df2["tipo"].str.lower().isin(["error", "warning"])].copy()
+    cat_counts = ew.groupby("categoria").size().sort_values(ascending=False).reset_index(name="cantidad")
+    with left:
+        st.subheader("Errores+Warnings por categoría")
+        st.bar_chart(cat_counts.set_index("categoria")["cantidad"])
+
+    # timeline por día (Error+Warning)
+    with right:
+        st.subheader("Timeline de incidentes / eventos (por día)")
+        tmp = ew.copy()
+        tmp["dia"] = pd.to_datetime(tmp["fecha_dt"]).dt.date
+        day_counts = tmp.groupby("dia").size().reset_index(name="cantidad").sort_values("dia")
+        st.line_chart(day_counts.set_index("dia")["cantidad"])
+
+    st.divider()
+
+    # Tabla eventos coloreada
+    st.subheader("Eventos (coloreados por severidad)")
+
+    show_cols = ["tipo", "codigo", "fecha", "contador", "firmware", "categoria", "severidad", "incidente_id", "ayuda"]
+    view = df2.copy()
+    view["incidente_id"] = view["incidente_id"].astype("Int64")
+    view = view[show_cols].copy()
+
+    st.dataframe(
+        view.style.apply(style_rows_by_sev, axis=1),
+        use_container_width=True,
+        height=520
+    )
+
+    # Tabla incidentes
+    st.subheader("Incidentes detectados (Warning+Error)")
+    if incidents.empty:
+        st.info("No se detectaron incidentes con esta configuración.")
+    else:
+        inc_view = incidents.copy()
+        inc_view["Inicio"] = pd.to_datetime(inc_view["Inicio"]).dt.strftime("%d-%m-%Y %H:%M:%S")
+        inc_view["Fin"] = pd.to_datetime(inc_view["Fin"]).dt.strftime("%d-%m-%Y %H:%M:%S")
+        st.dataframe(inc_view, use_container_width=True, height=360)
+
+    # Export Excel
+    st.divider()
+    today_str = date.today().isoformat()
+    filename = f"reporte_fallas_{today_str}.xlsx"
+    xls_bytes = make_excel_report(df2, incidents)
+
+    st.download_button(
+        label=f"Descargar Excel ({filename})",
+        data=xls_bytes,
+        file_name=filename,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True
+    )
+
+    

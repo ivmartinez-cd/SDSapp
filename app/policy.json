@@ -1,0 +1,27 @@
+{
+  "incidents": {
+    "window_minutes_default": 15,
+    "window_minutes_options": [
+      10,
+      15,
+      30
+    ]
+  },
+  "ticket_policy": {
+    "jam_paper": {
+      "errors_threshold": 3,
+      "within_hours": 48
+    },
+    "system_98": {
+      "reboot_threshold": 2,
+      "within_hours": 72,
+      "reboot_follow_minutes": 10
+    },
+    "firmware_49": {
+      "any_single_suggests_ticket": true,
+      "repeat_threshold": 2,
+      "within_hours": 168
+    }
+  },
+  "recency_hours": 48
+}

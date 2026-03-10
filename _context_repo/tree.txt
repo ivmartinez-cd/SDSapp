@@ -1,0 +1,25 @@
+App SDS/
+├── _context_repo/
+│   ├── _context_repo\all_py.txt (77261 bytes)
+│   ├── _context_repo\git_branch.txt (8 bytes)
+│   ├── _context_repo\git_head.txt (196 bytes)
+│   ├── _context_repo\git_status.txt (2267 bytes)
+│   ├── _context_repo\pip_freeze.txt (2878 bytes)
+│   ├── _context_repo\python.txt (193 bytes)
+│   └── _context_repo\tree.txt (657 bytes)
+├── app/
+│   ├── app\app.py (7073 bytes)
+│   ├── app\classification.py (5057 bytes)
+│   ├── app\config.py (3086 bytes)
+│   ├── app\excel_report.py (5634 bytes)
+│   ├── app\incidents.py (8850 bytes)
+│   ├── app\parsing.py (4031 bytes)
+│   ├── app\policy.json (469 bytes)
+│   ├── app\styling.py (1676 bytes)
+│   └── app\summary.py (7583 bytes)
+├── legacy/
+│   └── legacy\app.py (22856 bytes)
+├── _context_repo.zip (22994 bytes)
+├── collect_repo_context.py (6902 bytes)
+├── create_structure.py (1071 bytes)
+└── run_app.bat (203 bytes)

@@ -1,0 +1,26 @@
+{
+  "rules": [
+    {
+      "pattern": "57.00.03",
+      "category": "Cooling/Fan",
+      "severity": "ALTO",
+      "title": "Duplex fan FM2 failure",
+      "sds_links": [
+        {
+          "label": "HP SDS - Duplex fan FM2 failure",
+          "url": "https://kaas.hpcloud.hp.com/PROD/v2/render/6f9MBf85nTDaBBiqPb95Ticgu9Hvi4e6P+sLgNivP0AixxVXE_gqQN0wN_lUzSrS3baWCMgzPNv58k_ZyiYitXkZnA==/ish_12446021-255880-16?entitlement=10&audience=call_agent,customer,service_technician&isFullHTMLRequired=true"
+        }
+      ],
+      "notes": [
+        "Falla de cooler/ventilador duplex (FM2). Revisar obstrucción, cableado, sensor/tacómetro."
+      ]
+    },
+    {
+      "pattern": "57.00.*",
+      "category": "Cooling/Fan",
+      "severity": "ALTO",
+      "title": "Duplex fan / fan failure (familia 57.00)",
+      "sds_links": []
+    }
+  ]
+}
