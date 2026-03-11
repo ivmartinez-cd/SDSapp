@@ -84,7 +84,7 @@ def build_incidents(df: pd.DataFrame, window_minutes: int) -> Tuple[pd.DataFrame
     if sub.empty:
         return dfe, pd.DataFrame()
 
-    sub = sub.reset_index()  # 'index' = índice original en dfe
+    sub = sub.reset_index(names=["_orig_idx"])  # '_orig_idx' = índice original en dfe
 
     inc_id = 1
     sub.loc[0, "incidente_id"] = inc_id
@@ -98,7 +98,7 @@ def build_incidents(df: pd.DataFrame, window_minutes: int) -> Tuple[pd.DataFrame
             inc_id += 1
             sub.loc[i, "incidente_id"] = inc_id
 
-    dfe.loc[sub["index"].values, "incidente_id"] = sub["incidente_id"].values
+    dfe.loc[sub["_orig_idx"].values, "incidente_id"] = sub["incidente_id"].values
 
     g = dfe[is_incident_event].groupby("incidente_id", dropna=True)
 
@@ -168,9 +168,13 @@ def decide_service_needed(
     inc["Motivo"] = ""
     inc["Recencia"] = "Histórico"
 
+
     anchor_dt = None
     if df_events is not None and not df_events.empty and "fecha_dt" in df_events.columns:
         anchor_dt = pd.to_datetime(df_events["fecha_dt"], errors="coerce").max()
+        now_dt = pd.Timestamp.now()
+        if pd.notna(anchor_dt) and anchor_dt > now_dt:
+            anchor_dt = now_dt
 
     inc["Inicio_dt"] = pd.to_datetime(inc["Inicio"], errors="coerce")
     inc["Cat"] = inc["Categoría principal"].fillna("").astype(str)
@@ -181,8 +185,14 @@ def decide_service_needed(
 
     window_repeat = timedelta(hours=policy.repeat_window_hours)
 
+
     for i in range(len(inc)):
         t0 = inc.loc[i, "Inicio_dt"]
+        if pd.isna(t0):
+            inc.loc[i, "Recencia"] = "Histórico"
+            inc.loc[i, "Requiere técnico"] = "No"
+            inc.loc[i, "Motivo"] = "Timestamp inválido"
+            continue
 
         # ---- Gate recencia ----
         if cutoff_dt is not None and pd.notna(t0) and t0 < cutoff_dt:

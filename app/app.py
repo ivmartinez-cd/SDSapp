@@ -48,86 +48,6 @@ if policy_changed:
 # =========================
 # SIDEBAR: editors JSON (codes + policy)
 # =========================
-from pathlib import Path
-import json
-
-APP_DIR = Path(__file__).resolve().parent
-CODES_JSON_PATH = APP_DIR / "codes.json"
-POLICY_JSON_PATH = APP_DIR / "policy.json"
-
-st.sidebar.title("⚙️ Configuración")
-
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return ""
-    except Exception as e:
-        return f""
-
-def _write_text(path: Path, text: str) -> None:
-    path.write_text(text, encoding="utf-8")
-
-def _is_valid_json(text: str) -> tuple[bool, str]:
-    try:
-        json.loads(text)
-        return True, ""
-    except Exception as e:
-        return False, str(e)
-
-with st.sidebar.expander("🧩 Editar códigos (codes.json)", expanded=False):
-    if not CODES_JSON_PATH.exists():
-        st.info("No existe codes.json. Podés crearlo acá y guardarlo.")
-    codes_text = st.text_area(
-        "Contenido de codes.json",
-        value=_read_text(CODES_JSON_PATH),
-        height=260,
-        key="codes_json_editor",
-    )
-
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("💾 Guardar codes.json", width="stretch"):
-            ok, err = _is_valid_json(codes_text)
-            if not ok:
-                st.error(f"JSON inválido: {err}")
-            else:
-                _write_text(CODES_JSON_PATH, codes_text)
-                reload_codes()
-                st.success("codes.json guardado.")
-                # IMPORTANTE: recargar app para que tome reglas nuevas (cache en classification.py)
-                st.info("Tip: recargá la página (F5) para aplicar reglas nuevas.")
-
-    with col2:
-        if st.button("↩️ Recargar archivo", width="stretch"):
-            st.session_state["codes_json_editor"] = _read_text(CODES_JSON_PATH)
-            st.success("Editor recargado desde disco.")
-
-with st.sidebar.expander("📜 Editar política (policy.json)", expanded=False):
-    if not POLICY_JSON_PATH.exists():
-        st.warning("No existe policy.json en la carpeta app/. Si tu policy está en otra ruta, avisame.")
-    policy_text = st.text_area(
-        "Contenido de policy.json",
-        value=_read_text(POLICY_JSON_PATH),
-        height=260,
-        key="policy_json_editor",
-    )
-
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("💾 Guardar policy.json", use_container_width=True):
-            ok, err = _is_valid_json(policy_text)
-            if not ok:
-                st.error(f"JSON inválido: {err}")
-            else:
-                _write_text(POLICY_JSON_PATH, policy_text)
-                st.success("policy.json guardado.")
-                st.info("Tip: recargá la página (F5) para que la política se vuelva a leer.")
-
-    with col2:
-        if st.button("↩️ Recargar política", use_container_width=True):
-            st.session_state["policy_json_editor"] = _read_text(POLICY_JSON_PATH)
-            st.success("Editor recargado desde disco.")
 
 
 # =========================
@@ -188,7 +108,7 @@ if run:
 
     # -------- Decide service --------
     if not incidents.empty:
-        incidents = decide_service_needed(df2, incidents)
+        incidents = decide_service_needed(df2, incidents, policy=POLICY)
 
     # -------- Summary --------
     summary = build_narrative_summary(df2, incidents, window_minutes=window)
@@ -232,7 +152,7 @@ if run:
 
     st.dataframe(
         view.style.apply(style_rows_by_sev, axis=1),
-        width="stretch",
+        use_container_width=True,
         height=520,
     )
 
@@ -260,7 +180,7 @@ if run:
             if col in inc_view.columns:
                 inc_view[col] = pd.to_datetime(inc_view[col]).dt.strftime("%d-%m-%Y %H:%M:%S")
 
-        st.dataframe(inc_view, width="stretch", height=360)
+        st.dataframe(inc_view, use_container_width=True, height=360)
 
     # =========================
     # Export Excel
